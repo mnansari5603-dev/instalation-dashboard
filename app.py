@@ -1,13 +1,32 @@
-import io, os, re
+import base64, io, os, re
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Meter Install Dashboard", layout="wide")
+LOGO = next((n for n in ("logo.png", "logo.jpg", "logo.jpeg", "logo.webp", "logo.svg") if os.path.exists(n)), None)
+st.set_page_config(page_title="Meter Install Dashboard", page_icon=LOGO or "⚡", layout="wide")
 st.markdown("""<style>
-.block-container{padding-top:1.6rem;max-width:1200px}
-[data-testid="stMetricValue"]{font-weight:700}
-h1,h2,h3{font-weight:600}
+.block-container{padding-top:1rem;max-width:1280px}
+header[data-testid="stHeader"]{background:transparent}
+.hero{background:linear-gradient(135deg,#14365F 0%,#1F4A7C 100%);color:#fff;border-radius:14px;padding:18px 22px;
+  display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.hero-l{display:flex;align-items:center;gap:16px}
+.logo{background:#fff;border-radius:10px;padding:6px 12px;display:flex;align-items:center}
+.logo img{height:42px;max-width:180px;object-fit:contain}
+.ttl{font-size:1.55rem;font-weight:700;line-height:1.2}
+.sub{opacity:.82;font-size:.92rem;margin-top:2px}
+.pill{background:rgba(255,255,255,.16);border-radius:99px;padding:6px 14px;font-size:.85rem;white-space:nowrap}
+.kpi{background:#fff;border-radius:12px;padding:15px 18px;box-shadow:0 1px 4px rgba(20,54,95,.12);height:100%}
+.kpi .kl{font-size:.74rem;text-transform:uppercase;letter-spacing:.05em;color:#5b6b7c}
+.kpi .kv{font-size:2rem;font-weight:700;color:#14365F;line-height:1.2;margin-top:2px}
+.kpi .ks{font-size:.83rem;color:#5b6b7c}
+.kpi.acc{background:#14365F}.kpi.acc .kl,.kpi.acc .ks{color:#c6d4e6}.kpi.acc .kv{color:#fff}
+.kpi.g .kv{color:#1F8A5B}.kpi.a .kv{color:#C77700}.kpi.r .kv{color:#C0392B}.kpi.n .kv{color:#6b7886}
+.kpi.sm{padding:10px 14px}.kpi.sm .kv{font-size:1.5rem}
+[data-testid="stVerticalBlockBorderWrapper"]{background:#fff;border-radius:12px;border:none!important;box-shadow:0 1px 4px rgba(20,54,95,.12)}
+h4{color:#14365F;font-size:1.02rem!important;font-weight:600!important;margin:0 0 4px 0!important;padding:0!important}
+[data-baseweb="tab-list"]{gap:6px}
 </style>""", unsafe_allow_html=True)
 
 COLS = ["date", "worker", "meters"]
@@ -190,60 +209,137 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------- main page
-st.title("Meter Install Dashboard")
+def logo_html():
+    if not LOGO:
+        return ""
+    ext = LOGO.rsplit(".", 1)[1]
+    mime = {"svg": "image/svg+xml", "jpg": "image/jpeg"}.get(ext, f"image/{ext}")
+    b64 = base64.b64encode(open(LOGO, "rb").read()).decode()
+    return f'<div class="logo"><img src="data:{mime};base64,{b64}"></div>'
+
+
+def kpi(col, label, value, sub="", cls=""):
+    col.markdown(f'<div class="kpi {cls}"><div class="kl">{label}</div><div class="kv">{value}</div>'
+                 f'<div class="ks">{sub}</div></div>', unsafe_allow_html=True)
+
+
+def style_chart(ch):
+    return ch.configure_axis(grid=True, gridColor="#E6EBF1", domain=False, tickColor="#E6EBF1",
+                             labelColor="#5b6b7c", titleColor="#5b6b7c").configure_view(strokeWidth=0)
+
+
+last = max(df["date"]) if not df.empty else None
+st.markdown(f"""<div class="hero"><div class="hero-l">{logo_html()}<div>
+<div class="ttl">Meter Installation Dashboard</div>
+<div class="sub">Genus Power Infrastructures Limited &nbsp;·&nbsp; Field team performance</div></div></div>
+<div class="pill">{('Data till ' + last.strftime('%d %b %Y')) if last else 'No data yet'}</div></div>""",
+            unsafe_allow_html=True)
+
 if df.empty:
     st.info("No data yet. The admin can add the first file from the sidebar.")
     st.stop()
 
 months = sorted({d.strftime("%Y-%m") for d in df["date"]}, reverse=True)
-month = st.selectbox("Month", months, format_func=lambda x: pd.Timestamp(x + "-01").strftime("%B %Y"))
+mc, _ = st.columns([1, 3])
+month = mc.selectbox("Month", months, format_func=lambda x: pd.Timestamp(x + "-01").strftime("%B %Y"))
 p, present, down, dates, working, table = month_tables(df, month, target, absent_down)
 tot_m, tot_p, tot_met = int(table["Meters"].sum()), int(table["Days present"].sum()), int(table["Days target met"].sum())
-c = st.columns(4)
-c[0].metric("Meters this month", f"{tot_m:,}", f"{len(dates)} days, {len(table)} workers", delta_color="off")
-c[1].metric("Workers who were down", int((table["Days down"] > 0).sum()), f"{int(table['Days down'].sum())} days down in total", delta_color="off")
-c[2].metric(f"Target met ({target}+ meters)", f"{round(tot_met * 100 / tot_p) if tot_p else 0}%", f"{tot_met} of {tot_p} worker-days", delta_color="off")
-c[3].metric("Avg meters / worker / day", f"{tot_m / tot_p:.1f}" if tot_p else "0.0", f"vs target of {target}", delta_color="off")
+tot_down = int(table["Days down"].sum())
+pct = round(tot_met * 100 / tot_p) if tot_p else 0
 
-# ---- day report
-st.subheader("Report for the day")
-today = pd.Timestamp.today().date()
-default_ix = dates.index(today) if today in dates else len(dates) - 1
-cA, cB = st.columns(2)
-day = cA.selectbox("Day", dates[::-1], index=len(dates) - 1 - default_ix, format_func=lambda d: d.strftime("%d %b %Y (%a)"))
-pick = cB.selectbox("Worker", ["All workers"] + sorted(p.index, key=str.lower))
-j = dates.index(day)
-rows = []
-for i, wname in enumerate(p.index):
-    if present[i, j]:
-        v = int(p.iat[i, j]); status = "Target met" if v >= target else "Below"
-    else:
-        v = 0; status = "Down" if down[i, j] else "No entry"
-    rows.append((wname, status, v))
-day_df = pd.DataFrame(rows, columns=["Worker", "Status", "Meters"])
-cc = st.columns(5)
-for col, (label, key) in zip(cc[:4], [("Met target", "Target met"), ("Below target", "Below"), ("Down", "Down"), ("No entry", "No entry")]):
-    col.metric(label, int((day_df.Status == key).sum()))
-cc[4].metric("Total meters", int(day_df.Meters.sum()))
-st.caption("No entry = no installation recorded for that worker on this day. Down = no entry on a normal working day.")
-order = {"Target met": 0, "Below": 1, "Down": 2, "No entry": 3}
-show = day_df if pick == "All workers" else day_df[day_df.Worker == pick]
-show = show.sort_values(by=["Status", "Meters", "Worker"], key=lambda s: s.map(order) if s.name == "Status" else (-s if s.name == "Meters" else s.str.lower()))
-colors = {"Target met": "#d6efdd", "Below": "#fbeec6", "Down": "#f9dada", "No entry": "#eeeeee"}
-st.dataframe(show.style.map(lambda v: f"background-color:{colors[v]}" if v in colors else "", subset=["Status"]),
-             hide_index=True, width="stretch", height=min(520, 38 + 35 * len(show)))
+k = st.columns(4)
+kpi(k[0], "Meters this month", f"{tot_m:,}", f"{len(dates)} days · {len(table)} workers", "acc")
+kpi(k[1], "Workers who were down", int((table["Days down"] > 0).sum()), f"{tot_down} days down in total")
+kpi(k[2], f"Target met ({target}+ meters)", f"{pct}%", f"{tot_met} of {tot_p} worker-days")
+kpi(k[3], "Avg meters / worker / day", f"{tot_m / tot_p:.1f}" if tot_p else "0.0", f"vs target of {target}")
+st.write("")
 
-# ---- monthly
-st.subheader("Monthly report by worker")
+# ---- charts
+mdf = df[df["date"].map(lambda d: d.strftime("%Y-%m") == month)]
+daily = mdf.groupby("date", as_index=False)["meters"].sum()
+daily["date"] = pd.to_datetime(daily["date"])
+r1a, r1b = st.columns([2, 1])
+with r1a.container(border=True):
+    st.markdown("#### Meters installed per day")
+    bars = alt.Chart(daily).mark_bar(color="#F28C1B", size=14, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+        x=alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-45)),
+        y=alt.Y("meters:Q", title=None),
+        tooltip=[alt.Tooltip("date:T", title="Date", format="%d %b %Y"), alt.Tooltip("meters:Q", title="Meters")])
+    st.altair_chart(style_chart(bars.properties(height=270)), width="stretch")
+with r1b.container(border=True):
+    st.markdown("#### Target performance")
+    parts = pd.DataFrame({"Status": ["Target met", "Below target", "Down"],
+                          "Days": [tot_met, tot_p - tot_met, tot_down]})
+    if parts["Days"].sum() > 0:
+        arc = alt.Chart(parts).mark_arc(innerRadius=62, outerRadius=100).encode(
+            theta="Days:Q",
+            color=alt.Color("Status:N", scale=alt.Scale(domain=["Target met", "Below target", "Down"],
+                                                       range=["#1F8A5B", "#F2A33A", "#D9534F"]),
+                            legend=alt.Legend(orient="bottom", title=None)),
+            tooltip=["Status:N", "Days:Q"])
+        mid = alt.Chart(pd.DataFrame({"t": [f"{pct}%"]})).mark_text(size=30, fontWeight="bold", color="#14365F").encode(text="t:N")
+        st.altair_chart((arc + mid).properties(height=270).configure_view(strokeWidth=0), width="stretch")
+        st.caption("Share of worker-days")
+
+r2a, r2b = st.columns(2)
+with r2a.container(border=True):
+    st.markdown("#### Top 10 workers by meters")
+    top = table.head(10)
+    ch = alt.Chart(top).mark_bar(color="#14365F", cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
+        y=alt.Y("Worker:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
+        x=alt.X("Meters:Q", title=None), tooltip=["Worker", "Meters", "Days present"])
+    st.altair_chart(style_chart(ch.properties(height=300)), width="stretch")
+with r2b.container(border=True):
+    st.markdown("#### Most days down")
+    dn = table.sort_values(["Days down", "Meters"], ascending=[False, True]).head(10)
+    ch = alt.Chart(dn).mark_bar(color="#D9534F", cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
+        y=alt.Y("Worker:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
+        x=alt.X("Days down:Q", title=None), tooltip=["Worker", "Days down", "Days present"])
+    st.altair_chart(style_chart(ch.properties(height=300)), width="stretch")
+st.write("")
+
+# ---- reports
+tab1, tab2, tab3 = st.tabs(["Day report", "Monthly report", "Day by day"])
+
+with tab1:
+    today = pd.Timestamp.today().date()
+    default_ix = dates.index(today) if today in dates else len(dates) - 1
+    cA, cB = st.columns(2)
+    day = cA.selectbox("Day", dates[::-1], index=len(dates) - 1 - default_ix, format_func=lambda d: d.strftime("%d %b %Y (%a)"))
+    pick = cB.selectbox("Worker", ["All workers"] + sorted(p.index, key=str.lower))
+    j = dates.index(day)
+    rows = []
+    for i, wname in enumerate(p.index):
+        if present[i, j]:
+            v = int(p.iat[i, j]); status = "Target met" if v >= target else "Below"
+        else:
+            v = 0; status = "Down" if down[i, j] else "No entry"
+        rows.append((wname, status, v))
+    day_df = pd.DataFrame(rows, columns=["Worker", "Status", "Meters"])
+    cc = st.columns(5)
+    for col, (label, key, cls) in zip(cc[:4], [("Met target", "Target met", "g"), ("Below target", "Below", "a"),
+                                               ("Down", "Down", "r"), ("No entry", "No entry", "n")]):
+        kpi(col, label, int((day_df.Status == key).sum()), "", "sm " + cls)
+    kpi(cc[4], "Total meters", int(day_df.Meters.sum()), "", "sm")
+    st.caption("No entry = no installation recorded for that worker on this day. Down = no entry on a normal working day.")
+    order = {"Target met": 0, "Below": 1, "Down": 2, "No entry": 3}
+    show = day_df if pick == "All workers" else day_df[day_df.Worker == pick]
+    show = show.sort_values(by=["Status", "Meters", "Worker"],
+                            key=lambda s: s.map(order) if s.name == "Status" else (-s if s.name == "Meters" else s.str.lower()))
+    colors = {"Target met": "#d6efdd", "Below": "#fbeec6", "Down": "#f9dada", "No entry": "#eeeeee"}
+    st.dataframe(show.style.map(lambda v: f"background-color:{colors[v]}" if v in colors else "", subset=["Status"]),
+                 hide_index=True, width="stretch", height=min(520, 38 + 35 * len(show)))
+
 grid = grid_table(p, down, dates)
-st.dataframe(table, hide_index=True, width="stretch", height=420)
-st.download_button("Download Excel", to_excel(table, grid), f"meter-report-{month}.xlsx",
-                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+with tab2:
+    st.dataframe(table, hide_index=True, width="stretch", height=460)
+    st.download_button("Download Excel", to_excel(table, grid), f"meter-report-{month}.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-st.subheader("Day by day")
-def _c(v):
-    if v == "DOWN": return "background-color:#f9dada"
-    if v == "": return ""
-    return "background-color:#d6efdd" if int(v) >= target else "background-color:#fbeec6"
-gs = grid.astype(str)
-st.dataframe(gs.style.map(_c, subset=gs.columns[1:-1]), hide_index=True, width="stretch")
+with tab3:
+    def _c(v):
+        if v == "DOWN": return "background-color:#f9dada"
+        if v == "": return ""
+        return "background-color:#d6efdd" if int(v) >= target else "background-color:#fbeec6"
+    gs = grid.astype(str)
+    st.dataframe(gs.style.map(_c, subset=gs.columns[1:-1]), hide_index=True, width="stretch")
