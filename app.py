@@ -440,7 +440,11 @@ if has_wc and absent_down:
         f"{_wd} working days this month<br>On average {tot_down / max(_nd, 1):.1f} days down each · most: {_mx} days")
 else:
     kpi(k[1], "Workers who were down", "–", "Needs WC data and the Down setting")
-kpi(k[2], f"Target met ({target}+ meters)", f"{pct}%", f"{tot_met} of {tot_p} worker-days")
+_ld = p.iloc[:, -1].fillna(0) if p.shape[1] else pd.Series(dtype=float)
+_lw = int((_ld > 0).sum())
+_lm = int((_ld >= target).sum())
+_lname = pd.Timestamp(dates[-1]).strftime("%d %b") if len(dates) else ""
+kpi(k[2], f"Target met ({target}+ meters)", _lm, f"of {_lw} workers who worked on {_lname}<br>(latest day with data)")
 kpi(k[3], "Avg meters / worker / day", f"{tot_m / tot_p:.1f}" if tot_p else "0.0", f"vs target of {target}")
 st.write("")
 
