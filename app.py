@@ -31,7 +31,7 @@ h4{color:#14365F;font-size:1.02rem!important;font-weight:600!important;margin:0 
 
 COLS = ["date", "worker", "type", "circle", "supervisor", "meters"]
 TYPES = ["WC", "LTCT", "HTCT"]
-TYPE_COLORS = {"WC": "#F28C1B", "LTCT": "#14365F", "HTCT": "#2A9D8F"}
+TYPE_COLORS = {"WC": "#14365F", "LTCT": "#4F81B5", "HTCT": "#9AA9BA"}
 LOCAL = "data.csv"          # used only if Google Sheet is not set up (temporary on Streamlit Cloud)
 
 
@@ -76,6 +76,58 @@ def load():
     df["date"] = pd.to_datetime(df["date"]).dt.date
     df["meters"] = pd.to_numeric(df["meters"], errors="coerce").fillna(0).astype(int)
     return df[COLS]
+
+
+def _norm(x):
+    return " ".join(str(x).split()).lower()
+
+
+def _wid(x):
+    m = re.search(r"-\s*([0-9A-Za-z]+)\s*$", str(x))
+    return m.group(1).lower() if m else None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_map():
+    """Technician -> supervisor list given by the admin (overrides the supervisor in the reports)."""
+    if _use_sheet():
+        try:
+            import gspread
+            gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+            vals = gc.open_by_key(st.secrets["sheet_id"]).worksheet("Mapping").get_all_values()
+            return pd.DataFrame(vals[1:], columns=["worker", "supervisor"]) if len(vals) > 1 else None
+        except Exception:
+            return None
+    return pd.read_csv("mapping.csv", dtype=str) if os.path.exists("mapping.csv") else None
+
+
+def save_map(mp):
+    mp = mp[["worker", "supervisor"]].astype(str)
+    if _use_sheet():
+        import gspread
+        gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+        book = gc.open_by_key(st.secrets["sheet_id"])
+        try:
+            ws = book.worksheet("Mapping")
+        except gspread.WorksheetNotFound:
+            ws = book.add_worksheet("Mapping", rows=1000, cols=2)
+        ws.clear()
+        ws.update([["worker", "supervisor"]] + mp.values.tolist(), value_input_option="RAW")
+    else:
+        mp.to_csv("mapping.csv", index=False)
+    load_map.clear()
+
+
+def apply_map(df):
+    mp = load_map()
+    if mp is None or mp.empty:
+        return df
+    byname = {_norm(w): s.strip() for w, s in zip(mp["worker"], mp["supervisor"]) if str(s).strip()}
+    byid = {_wid(w): s.strip() for w, s in zip(mp["worker"], mp["supervisor"]) if _wid(w) and str(s).strip()}
+    new = [byname.get(_norm(w)) or byid.get(_wid(w)) for w in df["worker"]]
+    df = df.copy()
+    df["supervisor"] = [n if n else o for n, o in zip(new, df["supervisor"])]
+    return df
 
 
 def save(df):
@@ -242,7 +294,7 @@ def to_excel(table, grid, bysup):
 
 
 # ---------------------------------------------------------------- sidebar (admin upload)
-df = load()
+df = apply_map(load())
 with st.sidebar:
     st.header("Settings")
     target = st.number_input("Daily target (meters, all types together)", 1, 50, 5)
@@ -285,6 +337,26 @@ with st.sidebar:
                         st.rerun()
             except Exception as e:
                 st.error(f"Could not read the file: {e}")
+        with st.expander("Supervisor list (technician → supervisor)"):
+            mf = st.file_uploader("Excel or CSV with technician and supervisor", type=["xlsx", "xls", "csv"], key="mapf")
+            if mf is not None:
+                try:
+                    mdf0 = pd.read_csv(mf, dtype=str) if mf.name.lower().endswith(".csv") else pd.read_excel(mf, dtype=str)
+                    mh = list(mdf0.columns)
+                    gw = guess(mh, [r"technician|worker|created by|name"]) or 0
+                    gs = guess(mh, [r"supervisor"]) or (1 if len(mh) > 1 else 0)
+                    mw = st.selectbox("Technician column", mh, index=gw, key="mw")
+                    ms = st.selectbox("Supervisor column", mh, index=gs, key="ms")
+                    if st.button("Save supervisor list"):
+                        mp = mdf0[[mw, ms]].dropna().rename(columns={mw: "worker", ms: "supervisor"})
+                        mp = mp[mp["worker"].str.strip() != ""].drop_duplicates("worker", keep="last")
+                        save_map(mp)
+                        st.success(f"Saved {len(mp)} technicians.")
+                        st.rerun()
+                except Exception as e:
+                    st.error(f"Could not read the file: {e}")
+            cur = load_map()
+            st.caption(f"{0 if cur is None else len(cur)} technicians in the list. Technicians not in the list keep the supervisor from the report.")
         if st.button("Delete a day..."):
             st.session_state["del"] = True
         if st.session_state.get("del") and not df.empty:
@@ -335,11 +407,10 @@ if not sel_types:
     st.info("Choose at least one meter type.")
     st.stop()
 all_circles = sorted(set(df["circle"]))
-sel_circles = fc3.multiselect("Circle", all_circles, default=all_circles)
-if not sel_circles:
-    st.info("Choose at least one circle.")
-    st.stop()
-df = df[df["type"].isin(sel_types) & df["circle"].isin(sel_circles)]
+sel_circle = fc3.selectbox("Circle", ["All circles"] + all_circles)
+if sel_circle != "All circles":
+    df = df[df["circle"] == sel_circle]
+df = df[df["type"].isin(sel_types)]
 if df.empty:
     st.info("No data for this selection.")
     st.stop()
@@ -386,7 +457,7 @@ with r1b.container(border=True):
         arc = alt.Chart(parts).mark_arc(innerRadius=62, outerRadius=100).encode(
             theta="Days:Q",
             color=alt.Color("Status:N", scale=alt.Scale(domain=["Target met", "Below target", "Down"],
-                                                       range=["#1F8A5B", "#F2A33A", "#D9534F"]),
+                                                       range=["#2E7D5B", "#D9A441", "#B94A48"]),
                             legend=alt.Legend(orient="bottom", title=None)),
             tooltip=["Status:N", "Days:Q"])
         mid = alt.Chart(pd.DataFrame({"t": [f"{pct}%"]})).mark_text(size=30, fontWeight="bold", color="#14365F").encode(text="t:N")
@@ -410,12 +481,11 @@ if show_down:
     with cols2[1].container(border=True):
         st.markdown("#### Most days down")
         dn = table.sort_values(["Days down", "Meters"], ascending=[False, True]).head(10)
-        st.altair_chart(hbar(dn, "Days down", "#D9534F", ""), width="stretch")
+        st.altair_chart(hbar(dn, "Days down", "#B94A48", ""), width="stretch")
 st.write("")
 
 # ---- reports
-view = st.radio("View", ["Day report", "Monthly report", "By supervisor", "By circle", "Day by day"], horizontal=True,
-                label_visibility="collapsed", key="view")
+view = st.selectbox("Report", ["Day report", "Monthly report", "By supervisor", "By circle", "Day by day"], key="view")
 
 
 @st.fragment
