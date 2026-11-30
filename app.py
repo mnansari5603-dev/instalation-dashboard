@@ -29,7 +29,9 @@ h4{color:#14365F;font-size:1.02rem!important;font-weight:600!important;margin:0 
 [data-baseweb="tab-list"]{gap:6px}
 </style>""", unsafe_allow_html=True)
 
-COLS = ["date", "worker", "meters"]
+COLS = ["date", "worker", "type", "circle", "supervisor", "meters"]
+TYPES = ["WC", "LTCT", "HTCT"]
+TYPE_COLORS = {"WC": "#F28C1B", "LTCT": "#14365F", "HTCT": "#2A9D8F"}
 LOCAL = "data.csv"          # used only if Google Sheet is not set up (temporary on Streamlit Cloud)
 
 
@@ -51,21 +53,29 @@ def _worksheet():
     return gc.open_by_key(st.secrets["sheet_id"]).sheet1
 
 
-@st.cache_data(ttl=30, show_spinner="Loading data...")
+@st.cache_data(ttl=300, show_spinner="Loading data...")
 def load():
+    df = None
     if _use_sheet():
         vals = _worksheet().get_all_values()
-        df = pd.DataFrame(vals[1:], columns=COLS) if len(vals) > 1 else pd.DataFrame(columns=COLS)
+        if len(vals) > 1:
+            df = pd.DataFrame(vals[1:], columns=vals[0])
     elif os.path.exists(LOCAL):
         df = pd.read_csv(LOCAL, dtype=str)
-    else:
-        df = pd.DataFrame(columns=COLS)
-    if df.empty:
+    if df is None or df.empty:
         return pd.DataFrame({"date": pd.Series(dtype="object"), "worker": pd.Series(dtype="object"),
-                             "meters": pd.Series(dtype="int64")})
+                             "type": pd.Series(dtype="object"), "circle": pd.Series(dtype="object"),
+                             "supervisor": pd.Series(dtype="object"), "meters": pd.Series(dtype="int64")})
+    if "type" not in df.columns:
+        df["type"] = "WC"
+    df["type"] = df["type"].fillna("").replace("", "WC")
+    for c in ("circle", "supervisor"):
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].fillna("").replace("", "Unknown")
     df["date"] = pd.to_datetime(df["date"]).dt.date
     df["meters"] = pd.to_numeric(df["meters"], errors="coerce").fillna(0).astype(int)
-    return df
+    return df[COLS]
 
 
 def save(df):
@@ -94,7 +104,7 @@ def read_upload(f):
     if name.endswith((".csv", ".txt")):
         head = pd.read_csv(f, nrows=0)
         f.seek(0)
-        reader = lambda cols: pd.read_csv(f, usecols=cols)
+        reader = lambda cols: pd.read_csv(f, usecols=cols, low_memory=False)
     else:
         head = pd.read_excel(f, nrows=0)
         f.seek(0)
@@ -103,19 +113,33 @@ def read_upload(f):
     d = guess(headers, [r"^installation$", r"installation date|installed on|submitted on", r"date|tarikh"])
     w = guess(headers, [r"created by", r"installer|worker|technician|engineer|employee name|lineman", r"\bname\b|naam"], skip=(d,))
     m = guess(headers, [r"^meters?(\s*installed)?$|^(no\.? of |total )?meters?\s*(installed|count|done)$"], skip=(d, w))
-    return headers, d, w, m, reader
+    t = guess(headers, [r"^installation type$"], skip=(d, w))
+    c = guess(headers, [r"^circle name$", r"^circle$"], skip=(d, w))
+    sv = guess(headers, [r"^supervisor name$", r"^supervisor$"], skip=(d, w))
+    return headers, d, w, m, t, c, sv, reader
 
 
-def aggregate(raw, hd, hw, hm):
+def _clean(series):
+    return series.fillna("").astype(str).str.split().str.join(" ").str.title()
+
+
+def aggregate(raw, hd, hw, hm, ht, fixed_type, hc=None, hs=None):
     df = pd.DataFrame({"date": pd.to_datetime(raw[hd], errors="coerce", dayfirst=True).dt.date,
                        "worker": raw[hw].astype(str).str.split().str.join(" ")})
+    if ht is not None and fixed_type is None:
+        df["type"] = raw[ht].astype(str).str.upper().str.extract(r"(LTCT|HTCT|WC)", expand=False)
+    else:
+        df["type"] = fixed_type
+    df["circle"] = _clean(raw[hc]) if hc is not None else ""
+    df["supervisor"] = _clean(raw[hs]) if hs is not None else ""
     df["meters"] = 1 if hm is None else pd.to_numeric(raw[hm], errors="coerce").fillna(0).clip(lower=0).round().astype(int)
-    df = df.dropna(subset=["date"])
+    df = df.dropna(subset=["date", "type"])
     df = df[(df.worker != "") & (df.worker.str.lower() != "nan")]
-    return df.groupby(["date", "worker"], as_index=False)["meters"].sum()
+    return df.groupby(["date", "worker", "type", "circle", "supervisor"], as_index=False)["meters"].sum()
 
 
 # ---------------------------------------------------------------- calculations
+@st.cache_data(show_spinner=False)
 def month_tables(df, month, target, absent_down):
     m = df[df["date"].map(lambda d: d.strftime("%Y-%m")) == month]
     p = m.pivot_table(index="worker", columns="date", values="meters", aggfunc="sum")
@@ -124,27 +148,41 @@ def month_tables(df, month, target, absent_down):
     dates = list(p.columns)
     down = np.zeros_like(present)
     working = np.zeros(len(dates), dtype=bool)
-    if len(p):
-        working = present.sum(axis=0) >= 0.3 * len(p)
-    if absent_down and len(p):
-        first = present.argmax(axis=1)
-        idx = np.arange(len(dates))[None, :]
-        down = (~present) & (idx >= first[:, None]) & working[None, :]
+    # "Down" is only worked out for the WC field team, in months that have WC data
+    core = p.index.isin(m.loc[m["type"] == "WC", "worker"].unique())
+    if len(p) and core.any():
+        working = present[core].sum(axis=0) >= 0.3 * core.sum()
+        if absent_down:
+            first = present.argmax(axis=1)
+            idx = np.arange(len(dates))[None, :]
+            down = (~present) & (idx >= first[:, None]) & working[None, :] & core[:, None]
     vals = p.fillna(0).to_numpy()
     pres_days = present.sum(axis=1)
     met = ((vals >= target) & present).sum(axis=1)
-    table = pd.DataFrame({
-        "Worker": p.index,
-        "Meters": vals.sum(axis=1).astype(int),
+    cols = {"Worker": p.index}
+    if len(m):
+        cs = (m.groupby(["worker", "circle"])["meters"].sum().reset_index()
+              .sort_values("meters", ascending=False).drop_duplicates("worker").set_index("worker")["circle"])
+        sv = (m.groupby(["worker", "supervisor"])["meters"].sum().reset_index().sort_values("meters", ascending=False)
+              .groupby("worker")["supervisor"].agg(", ".join))
+        cols["Circle"] = cs.reindex(p.index).fillna("Unknown").to_numpy()
+        cols["Supervisor"] = sv.reindex(p.index).fillna("Unknown").to_numpy()
+    cols["Meters"] = vals.sum(axis=1).astype(int)
+    tp = m.pivot_table(index="worker", columns="type", values="meters", aggfunc="sum")
+    for t in TYPES:
+        if t in tp.columns:
+            cols[t] = tp[t].reindex(p.index).fillna(0).astype(int).to_numpy()
+    cols.update({
         "Days present": pres_days,
         "Days down": down.sum(axis=1),
         "Days target met": met,
         "Target %": np.where(pres_days > 0, met / np.maximum(pres_days, 1) * 100, 0).round(0).astype(int),
-        "Avg / day": np.where(pres_days > 0, vals.sum(axis=1) / np.maximum(pres_days, 1), 0).round(1),
-    }).sort_values("Meters", ascending=False).reset_index(drop=True)
+        "Avg / day": np.where(pres_days > 0, vals.sum(axis=1) / np.maximum(pres_days, 1), 0).round(1)})
+    table = pd.DataFrame(cols).sort_values("Meters", ascending=False).reset_index(drop=True)
     return p, present, down, dates, working, table
 
 
+@st.cache_data(show_spinner=False)
 def grid_table(p, down, dates):
     vals = p.to_numpy()
     cells = [["DOWN" if down[i, j] else ("" if np.isnan(vals[i, j]) else int(vals[i, j]))
@@ -155,11 +193,51 @@ def grid_table(p, down, dates):
     return g
 
 
-def to_excel(table, grid):
+@st.cache_data(show_spinner=False)
+def sup_tables(mdf):
+    """Which technicians worked under which supervisor, from the records themselves."""
+    if mdf.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    tp = mdf.pivot_table(index=["supervisor", "worker"], columns="type", values="meters", aggfunc="sum", fill_value=0)
+    tcols = [t for t in TYPES if t in tp.columns]
+    det = tp[tcols].copy()
+    det["Meters"] = det.sum(axis=1)
+    circ = (mdf.groupby(["supervisor", "worker", "circle"])["meters"].sum().reset_index()
+            .sort_values("meters", ascending=False).drop_duplicates(["supervisor", "worker"])
+            .set_index(["supervisor", "worker"])["circle"])
+    det.insert(0, "Circle", circ.reindex(det.index).to_numpy())
+    det["Days worked"] = mdf.groupby(["supervisor", "worker"])["date"].nunique().reindex(det.index).to_numpy()
+    det = det.reset_index().rename(columns={"supervisor": "Supervisor", "worker": "Technician"})
+    det = det.sort_values(["Supervisor", "Meters"], ascending=[True, False], key=lambda s: s.str.lower() if s.name == "Supervisor" else s)
+    sc = mdf.groupby("supervisor")["circle"].agg(lambda s: ", ".join(sorted(set(s))))
+    summ = det.groupby("Supervisor").agg(Technicians=("Technician", "nunique"), Meters=("Meters", "sum")).reset_index()
+    summ.insert(1, "Circle", summ["Supervisor"].map(sc))
+    return summ.sort_values("Meters", ascending=False).reset_index(drop=True), det.reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def circle_table(mdf):
+    if mdf.empty:
+        return pd.DataFrame()
+    tp = mdf.pivot_table(index="circle", columns="type", values="meters", aggfunc="sum", fill_value=0)
+    out = pd.DataFrame({"Circle": tp.index,
+                        "Technicians": mdf.groupby("circle")["worker"].nunique().reindex(tp.index).to_numpy(),
+                        "Supervisors": mdf.groupby("circle")["supervisor"].nunique().reindex(tp.index).to_numpy()})
+    for t in TYPES:
+        if t in tp.columns:
+            out[t] = tp[t].to_numpy()
+    out["Meters"] = tp.sum(axis=1).to_numpy()
+    out["Avg / technician"] = (out["Meters"] / out["Technicians"].clip(lower=1)).round(1)
+    return out.sort_values("Meters", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def to_excel(table, grid, bysup):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         table.to_excel(xw, sheet_name="Monthly", index=False)
         grid.to_excel(xw, sheet_name="DayWise", index=False)
+        bysup.to_excel(xw, sheet_name="BySupervisor", index=False)
     return buf.getvalue()
 
 
@@ -167,8 +245,8 @@ def to_excel(table, grid):
 df = load()
 with st.sidebar:
     st.header("Settings")
-    target = st.number_input("Daily target (meters)", 1, 50, 5)
-    absent_down = st.checkbox("No row on a working day = Down", True)
+    target = st.number_input("Daily target (meters, all types together)", 1, 50, 5)
+    absent_down = st.checkbox("No row on a working day = Down (WC team)", True)
     st.divider()
     st.subheader("Admin: add daily file")
     pwd = st.text_input("Password", type="password")
@@ -177,29 +255,40 @@ with st.sidebar:
         up = st.file_uploader("Excel or CSV", type=["xlsx", "xls", "csv"])
         if up is not None:
             try:
-                headers, d, w, m, reader = read_upload(up)
+                headers, d, w, m, t, c, sv, reader = read_upload(up)
                 hd = st.selectbox("Date column", headers, index=d if d is not None else 0)
                 hw = st.selectbox("Worker name column", headers, index=w if w is not None else 0)
                 opts = ["Each row = 1 meter"] + headers
                 hm = st.selectbox("Meters column", opts, index=(m + 1) if m is not None else 0)
+                topts = (["Auto (from Installation Type column)"] if t is not None else []) + TYPES
+                ty = st.selectbox("Meter type", topts)
+                nopt = ["— none —"] + headers
+                hc = st.selectbox("Circle column", nopt, index=(c + 1) if c is not None else 0)
+                hs = st.selectbox("Supervisor column", nopt, index=(sv + 1) if sv is not None else 0)
+                st.caption("A file only replaces earlier data of the same type and the same dates.")
                 if st.button("Save for everyone", type="primary"):
-                    cols = [hd, hw] + ([] if hm == opts[0] else [hm])
+                    fixed = None if ty.startswith("Auto") else ty
+                    hc = None if hc == nopt[0] else hc
+                    hs = None if hs == nopt[0] else hs
+                    cols = [hd, hw] + ([] if hm == opts[0] else [hm]) + ([headers[t]] if fixed is None else []) + [x for x in (hc, hs) if x]
                     raw = reader(list(dict.fromkeys(cols)))
-                    new = aggregate(raw, hd, hw, None if hm == opts[0] else hm)
+                    new = aggregate(raw, hd, hw, None if hm == opts[0] else hm, headers[t] if t is not None else None, fixed, hc, hs)
                     if new.empty:
                         st.error("No valid rows found. Check the column choices.")
                     else:
                         old = load()
-                        merged = pd.concat([old[~old["date"].isin(new["date"].unique())], new], ignore_index=True)
-                        save(merged)
-                        st.success(f"Saved {new['date'].nunique()} days, {int(new['meters'].sum())} meters.")
+                        keys = set(zip(new["date"], new["type"]))
+                        keep = old[[(a, b) not in keys for a, b in zip(old["date"], old["type"])]]
+                        save(pd.concat([keep, new], ignore_index=True))
+                        per = new.groupby("type")["meters"].sum().to_dict()
+                        st.success(f"Saved {new['date'].nunique()} days: " + ", ".join(f"{k} {v}" for k, v in per.items()) + " meters.")
                         st.rerun()
             except Exception as e:
                 st.error(f"Could not read the file: {e}")
         if st.button("Delete a day..."):
             st.session_state["del"] = True
         if st.session_state.get("del") and not df.empty:
-            dd = st.selectbox("Day to delete", sorted(df["date"].unique(), reverse=True))
+            dd = st.selectbox("Day to delete (all types)", sorted(df["date"].unique(), reverse=True))
             if st.button("Confirm delete"):
                 save(df[df["date"] != dd]); st.session_state["del"] = False; st.rerun()
     elif pwd:
@@ -239,32 +328,55 @@ if df.empty:
     st.info("No data yet. The admin can add the first file from the sidebar.")
     st.stop()
 
+avail = [t for t in TYPES if t in set(df["type"])]
+fc1, fc2, fc3 = st.columns([1, 1.5, 1.5])
+sel_types = fc2.multiselect("Meter types", avail, default=avail)
+if not sel_types:
+    st.info("Choose at least one meter type.")
+    st.stop()
+all_circles = sorted(set(df["circle"]))
+sel_circles = fc3.multiselect("Circle", all_circles, default=all_circles)
+if not sel_circles:
+    st.info("Choose at least one circle.")
+    st.stop()
+df = df[df["type"].isin(sel_types) & df["circle"].isin(sel_circles)]
+if df.empty:
+    st.info("No data for this selection.")
+    st.stop()
 months = sorted({d.strftime("%Y-%m") for d in df["date"]}, reverse=True)
-mc, _ = st.columns([1, 3])
-month = mc.selectbox("Month", months, format_func=lambda x: pd.Timestamp(x + "-01").strftime("%B %Y"))
+month = fc1.selectbox("Month", months, format_func=lambda x: pd.Timestamp(x + "-01").strftime("%B %Y"))
 p, present, down, dates, working, table = month_tables(df, month, target, absent_down)
+mdf = df[df["date"].map(lambda d: d.strftime("%Y-%m") == month)]
+has_wc = bool((mdf["type"] == "WC").any())
 tot_m, tot_p, tot_met = int(table["Meters"].sum()), int(table["Days present"].sum()), int(table["Days target met"].sum())
 tot_down = int(table["Days down"].sum())
 pct = round(tot_met * 100 / tot_p) if tot_p else 0
+by_type = mdf.groupby("type")["meters"].sum().to_dict()
+type_line = " · ".join(f"{t} {by_type[t]:,}" for t in TYPES if t in by_type)
 
 k = st.columns(4)
-kpi(k[0], "Meters this month", f"{tot_m:,}", f"{len(dates)} days · {len(table)} workers", "acc")
-kpi(k[1], "Workers who were down", int((table["Days down"] > 0).sum()), f"{tot_down} days down in total")
+kpi(k[0], "Meters this month", f"{tot_m:,}", f"{len(dates)} days · {len(table)} workers<br>{type_line}", "acc")
+if has_wc and absent_down:
+    kpi(k[1], "Workers who were down", int((table["Days down"] > 0).sum()), f"{tot_down} days down in total")
+else:
+    kpi(k[1], "Workers who were down", "–", "Needs WC data and the Down setting")
 kpi(k[2], f"Target met ({target}+ meters)", f"{pct}%", f"{tot_met} of {tot_p} worker-days")
 kpi(k[3], "Avg meters / worker / day", f"{tot_m / tot_p:.1f}" if tot_p else "0.0", f"vs target of {target}")
 st.write("")
 
 # ---- charts
-mdf = df[df["date"].map(lambda d: d.strftime("%Y-%m") == month)]
-daily = mdf.groupby("date", as_index=False)["meters"].sum()
+daily = mdf.groupby(["date", "type"], as_index=False)["meters"].sum()
 daily["date"] = pd.to_datetime(daily["date"])
 r1a, r1b = st.columns([2, 1])
 with r1a.container(border=True):
     st.markdown("#### Meters installed per day")
-    bars = alt.Chart(daily).mark_bar(color="#F28C1B", size=14, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+    bars = alt.Chart(daily).mark_bar(size=14, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
         x=alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-45)),
         y=alt.Y("meters:Q", title=None),
-        tooltip=[alt.Tooltip("date:T", title="Date", format="%d %b %Y"), alt.Tooltip("meters:Q", title="Meters")])
+        color=alt.Color("type:N", scale=alt.Scale(domain=list(TYPE_COLORS), range=list(TYPE_COLORS.values())),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("date:T", title="Date", format="%d %b %Y"), alt.Tooltip("type:N", title="Type"),
+                 alt.Tooltip("meters:Q", title="Meters")])
     st.altair_chart(style_chart(bars.properties(height=270)), width="stretch")
 with r1b.container(border=True):
     st.markdown("#### Target performance")
@@ -281,47 +393,61 @@ with r1b.container(border=True):
         st.altair_chart((arc + mid).properties(height=270).configure_view(strokeWidth=0), width="stretch")
         st.caption("Share of worker-days")
 
-r2a, r2b = st.columns(2)
-with r2a.container(border=True):
+
+def hbar(data, field, color, title):
+    ch = alt.Chart(data).mark_bar(color=color, cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
+        y=alt.Y("Worker:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
+        x=alt.X(f"{field}:Q", title=None), tooltip=["Worker", field, "Days present"])
+    return style_chart(ch.properties(height=300))
+
+
+show_down = tot_down > 0
+cols2 = st.columns(2) if show_down else [st.container()]
+with cols2[0].container(border=True):
     st.markdown("#### Top 10 workers by meters")
-    top = table.head(10)
-    ch = alt.Chart(top).mark_bar(color="#14365F", cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
-        y=alt.Y("Worker:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
-        x=alt.X("Meters:Q", title=None), tooltip=["Worker", "Meters", "Days present"])
-    st.altair_chart(style_chart(ch.properties(height=300)), width="stretch")
-with r2b.container(border=True):
-    st.markdown("#### Most days down")
-    dn = table.sort_values(["Days down", "Meters"], ascending=[False, True]).head(10)
-    ch = alt.Chart(dn).mark_bar(color="#D9534F", cornerRadiusTopRight=3, cornerRadiusBottomRight=3).encode(
-        y=alt.Y("Worker:N", sort="-x", title=None, axis=alt.Axis(labelLimit=220)),
-        x=alt.X("Days down:Q", title=None), tooltip=["Worker", "Days down", "Days present"])
-    st.altair_chart(style_chart(ch.properties(height=300)), width="stretch")
+    st.altair_chart(hbar(table.head(10), "Meters", "#14365F", ""), width="stretch")
+if show_down:
+    with cols2[1].container(border=True):
+        st.markdown("#### Most days down")
+        dn = table.sort_values(["Days down", "Meters"], ascending=[False, True]).head(10)
+        st.altair_chart(hbar(dn, "Days down", "#D9534F", ""), width="stretch")
 st.write("")
 
 # ---- reports
-tab1, tab2, tab3 = st.tabs(["Day report", "Monthly report", "Day by day"])
+view = st.radio("View", ["Day report", "Monthly report", "By supervisor", "By circle", "Day by day"], horizontal=True,
+                label_visibility="collapsed", key="view")
 
-with tab1:
+
+@st.fragment
+def day_report(p, present, down, dates, target, mdf, info):
     today = pd.Timestamp.today().date()
     default_ix = dates.index(today) if today in dates else len(dates) - 1
     cA, cB = st.columns(2)
     day = cA.selectbox("Day", dates[::-1], index=len(dates) - 1 - default_ix, format_func=lambda d: d.strftime("%d %b %Y (%a)"))
     pick = cB.selectbox("Worker", ["All workers"] + sorted(p.index, key=str.lower))
     j = dates.index(day)
+    tcols = [t for t in TYPES if t in set(mdf["type"])]
+    dt = mdf[mdf["date"] == day].pivot_table(index="worker", columns="type", values="meters", aggfunc="sum")
+    dtd = dt.to_dict("index")
+    dday = mdf[mdf["date"] == day]
+    cm = dday.groupby("worker")["circle"].agg(lambda s: ", ".join(sorted(set(s)))).to_dict()
+    svm = dday.groupby("worker")["supervisor"].agg(lambda s: ", ".join(sorted(set(s)))).to_dict()
     rows = []
     for i, wname in enumerate(p.index):
         if present[i, j]:
             v = int(p.iat[i, j]); status = "Target met" if v >= target else "Below"
         else:
             v = 0; status = "Down" if down[i, j] else "No entry"
-        rows.append((wname, status, v))
-    day_df = pd.DataFrame(rows, columns=["Worker", "Status", "Meters"])
+        per = [int(x) if pd.notna(x) else 0 for x in (dtd.get(wname, {}).get(t) for t in tcols)]
+        ci, si = info.get(wname, ("Unknown", "Unknown"))
+        rows.append((wname, cm.get(wname, ci), svm.get(wname, si), status, v, *per))
+    day_df = pd.DataFrame(rows, columns=["Worker", "Circle", "Supervisor", "Status", "Meters"] + tcols)
     cc = st.columns(5)
     for col, (label, key, cls) in zip(cc[:4], [("Met target", "Target met", "g"), ("Below target", "Below", "a"),
                                                ("Down", "Down", "r"), ("No entry", "No entry", "n")]):
         kpi(col, label, int((day_df.Status == key).sum()), "", "sm " + cls)
     kpi(cc[4], "Total meters", int(day_df.Meters.sum()), "", "sm")
-    st.caption("No entry = no installation recorded for that worker on this day. Down = no entry on a normal working day.")
+    st.caption("No entry = no installation recorded for that worker on this day. Down = no entry on a normal working day (WC team).")
     order = {"Target met": 0, "Below": 1, "Down": 2, "No entry": 3}
     show = day_df if pick == "All workers" else day_df[day_df.Worker == pick]
     show = show.sort_values(by=["Status", "Meters", "Worker"],
@@ -330,13 +456,43 @@ with tab1:
     st.dataframe(show.style.map(lambda v: f"background-color:{colors[v]}" if v in colors else "", subset=["Status"]),
                  hide_index=True, width="stretch", height=min(520, 38 + 35 * len(show)))
 
-grid = grid_table(p, down, dates)
-with tab2:
-    st.dataframe(table, hide_index=True, width="stretch", height=460)
-    st.download_button("Download Excel", to_excel(table, grid), f"meter-report-{month}.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-with tab3:
+if view == "Day report":
+    day_report(p, present, down, dates, target, mdf, dict(zip(table["Worker"], zip(table["Circle"], table["Supervisor"]))))
+elif view == "Monthly report":
+    grid = grid_table(p, down, dates)
+    st.dataframe(table, hide_index=True, width="stretch", height=460)
+    st.download_button("Download Excel", to_excel(table, grid, sup_tables(mdf)[1]), f"meter-report-{month}.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+elif view == "By supervisor":
+    summ, det = sup_tables(mdf)
+    st.caption("Technicians are listed under every supervisor name written in their records. "
+               "A technician can appear under more than one supervisor. Supervisor names are typed in the form, "
+               "so different spellings show as different supervisors.")
+    cs1, cs2 = st.columns([2, 1])
+    pick_s = cs1.selectbox("Supervisor", ["All supervisors"] + list(summ["Supervisor"]))
+    k2 = st.columns(3)
+    sel = det if pick_s == "All supervisors" else det[det["Supervisor"] == pick_s]
+    kpi(k2[0], "Supervisors", summ["Supervisor"].nunique() if pick_s == "All supervisors" else 1, "", "sm")
+    kpi(k2[1], "Technician entries", len(sel), "", "sm")
+    kpi(k2[2], "Meters", int(sel["Meters"].sum()), "", "sm")
+    st.write("")
+    if pick_s == "All supervisors":
+        st.markdown("#### Supervisor summary")
+        st.dataframe(summ, hide_index=True, width="stretch", height=min(420, 38 + 35 * len(summ)))
+    st.markdown("#### Technicians under " + ("each supervisor" if pick_s == "All supervisors" else pick_s))
+    st.dataframe(sel, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(sel)))
+elif view == "By circle":
+    ct = circle_table(mdf)
+    st.dataframe(ct, hide_index=True, width="stretch")
+    if len(ct):
+        chc = alt.Chart(ct).mark_bar(color="#14365F", cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+            x=alt.X("Circle:N", title=None, sort="-y"), y=alt.Y("Meters:Q", title=None),
+            tooltip=["Circle", "Technicians", "Supervisors", "Meters"])
+        st.altair_chart(style_chart(chc.properties(height=260)), width="stretch")
+else:
+    grid = grid_table(p, down, dates)
+
     def _c(v):
         if v == "DOWN": return "background-color:#f9dada"
         if v == "": return ""
