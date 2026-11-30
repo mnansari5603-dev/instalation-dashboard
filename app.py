@@ -433,7 +433,11 @@ else:
     kpi(k[4], "Top circle", "–", "")
 kpi(k[0], "Meters this month", f"{tot_m:,}", f"{len(dates)} days · {len(table)} workers<br>{type_line}", "acc")
 if has_wc and absent_down:
-    kpi(k[1], "Workers who were down", int((table["Days down"] > 0).sum()), f"{tot_down} days down in total")
+    _nd = int((table["Days down"] > 0).sum())
+    _wd = int(np.sum(working))
+    _mx = int(table["Days down"].max()) if len(table) else 0
+    kpi(k[1], "Workers who were down", _nd,
+        f"{_wd} working days this month<br>On average {tot_down / max(_nd, 1):.1f} days down each · most: {_mx} days")
 else:
     kpi(k[1], "Workers who were down", "–", "Needs WC data and the Down setting")
 kpi(k[2], f"Target met ({target}+ meters)", f"{pct}%", f"{tot_met} of {tot_p} worker-days")
