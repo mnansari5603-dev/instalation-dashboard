@@ -402,10 +402,9 @@ if df.empty:
 
 avail = [t for t in TYPES if t in set(df["type"])]
 fc1, fc2, fc3 = st.columns([1, 1.5, 1.5])
-sel_types = fc2.multiselect("Meter types", avail, default=avail)
-if not sel_types:
-    st.info("Choose at least one meter type.")
-    st.stop()
+sel_type = fc2.selectbox("Meter type", ["All types"] + avail)
+sel_types = avail if sel_type == "All types" else [sel_type]
+df_full = df[df["type"].isin(sel_types)]
 all_circles = sorted(set(df["circle"]))
 sel_circle = fc3.selectbox("Circle", ["All circles"] + all_circles)
 if sel_circle != "All circles":
@@ -425,7 +424,13 @@ pct = round(tot_met * 100 / tot_p) if tot_p else 0
 by_type = mdf.groupby("type")["meters"].sum().to_dict()
 type_line = " · ".join(f"{t} {by_type[t]:,}" for t in TYPES if t in by_type)
 
-k = st.columns(4)
+_cm = df_full[df_full["date"].map(lambda d: d.strftime("%Y-%m") == month)].groupby("circle")["meters"].sum()
+_cm = _cm[_cm.index != "Unknown"] if (_cm.index != "Unknown").any() else _cm
+k = st.columns(5)
+if len(_cm):
+    kpi(k[4], "Top circle", _cm.idxmax(), f"{int(_cm.max()):,} meters · {_cm.max() * 100 / _cm.sum():.0f}% of total", "acc")
+else:
+    kpi(k[4], "Top circle", "–", "")
 kpi(k[0], "Meters this month", f"{tot_m:,}", f"{len(dates)} days · {len(table)} workers<br>{type_line}", "acc")
 if has_wc and absent_down:
     kpi(k[1], "Workers who were down", int((table["Days down"] > 0).sum()), f"{tot_down} days down in total")
