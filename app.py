@@ -122,11 +122,25 @@ def apply_map(df):
     mp = load_map()
     if mp is None or mp.empty:
         return df
-    byname = {_norm(w): s.strip() for w, s in zip(mp["worker"], mp["supervisor"]) if str(s).strip()}
-    byid = {_wid(w): s.strip() for w, s in zip(mp["worker"], mp["supervisor"]) if _wid(w) and str(s).strip()}
-    new = [byname.get(_norm(w)) or byid.get(_wid(w)) for w in df["worker"]]
+    byname, byid, bynm = {}, {}, {}
+    for w, sp in zip(mp["worker"], mp["supervisor"]):
+        sp = str(sp).strip()
+        sp = "Not assigned" if sp in ("", "0", "nan", "None") else sp
+        byname[_norm(w)] = sp
+        if _wid(w):
+            byid[_wid(w)] = sp
+        else:
+            bynm[_norm(w)] = sp          # sheet entry without an ID: match on the name alone
+    def find(w):
+        n = _norm(w)
+        if n in byname:
+            return byname[n]
+        if _wid(w) and _wid(w) in byid:
+            return byid[_wid(w)]
+        base = _norm(re.sub(r"\s*-\s*[0-9A-Za-z]+\s*$", "", str(w)))
+        return bynm.get(base, "Not in list")
     df = df.copy()
-    df["supervisor"] = [n if n else o for n, o in zip(new, df["supervisor"])]
+    df["supervisor"] = [find(w) for w in df["worker"]]
     return df
 
 
@@ -344,7 +358,7 @@ with st.sidebar:
                     mdf0 = pd.read_csv(mf, dtype=str) if mf.name.lower().endswith(".csv") else pd.read_excel(mf, dtype=str)
                     mh = list(mdf0.columns)
                     gw = guess(mh, [r"technician|worker|created by|name"]) or 0
-                    gs = guess(mh, [r"supervisor"]) or (1 if len(mh) > 1 else 0)
+                    gs = guess(mh, [r"supervis"]) or (1 if len(mh) > 1 else 0)
                     mw = st.selectbox("Technician column", mh, index=gw, key="mw")
                     ms = st.selectbox("Supervisor column", mh, index=gs, key="ms")
                     if st.button("Save supervisor list"):
@@ -356,7 +370,7 @@ with st.sidebar:
                 except Exception as e:
                     st.error(f"Could not read the file: {e}")
             cur = load_map()
-            st.caption(f"{0 if cur is None else len(cur)} technicians in the list. Technicians not in the list keep the supervisor from the report.")
+            st.caption(f"{0 if cur is None else len(cur)} technicians in the list. Technicians who are not in the list show as \"Not in list\".")
         if st.button("Delete a day..."):
             st.session_state["del"] = True
         if st.session_state.get("del") and not df.empty:
