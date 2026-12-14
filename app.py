@@ -38,6 +38,7 @@ header[data-testid="stHeader"]{background:transparent}
 .logo img{height:40px;max-width:180px;object-fit:contain}
 .eyebrow{font-size:.78rem;letter-spacing:.14em;text-transform:uppercase;color:#1F4E8C;font-weight:600}
 .hl{font-size:1.85rem;font-weight:700;line-height:1.25;color:#1F2D3A}
+.hl .thism{font-size:1.25rem;font-weight:600;color:#1F4E8C}
 .hl .num{color:#E07B00;font-size:2.5rem;font-weight:800}
 .sub{color:#5b6b7c;font-size:.92rem;margin-top:2px}
 .pill{background:#E3EEF9;color:#1F4E8C;border-radius:99px;padding:6px 14px;font-size:.85rem;white-space:nowrap;font-weight:600}
@@ -61,9 +62,9 @@ h4{color:#1F4E8C;font-size:1.02rem!important;font-weight:600!important;margin:0 
 </style>""", unsafe_allow_html=True)
 
 COLS = ["date", "worker", "type", "circle", "supervisor", "meters"]
-TYPES = ["WC", "LTCT", "HTCT"]
+TYPES = ["WC", "LTCT", "HTCT", "DTR"]
 NAV = ["Dashboard", "Day report", "Monthly report", "Supervisors", "Circles", "Day by day"]
-TYPE_COLORS = {"WC": "#1F4E8C", "LTCT": "#4FA3A5", "HTCT": "#A3B1A8"}
+TYPE_COLORS = {"WC": "#1F4E8C", "LTCT": "#4FA3A5", "HTCT": "#A3B1A8", "DTR": "#8E6BBF"}
 LOCAL = "data.csv"          # used only if Google Sheet is not set up (temporary on Streamlit Cloud)
 
 
@@ -244,7 +245,7 @@ def aggregate(raw, hd, hw, hm, ht, fixed_type, hc=None, hs=None):
     df = pd.DataFrame({"date": pd.to_datetime(raw[hd], errors="coerce", dayfirst=True).dt.date,
                        "worker": raw[hw].astype(str).str.split().str.join(" ")})
     if ht is not None and fixed_type is None:
-        df["type"] = raw[ht].astype(str).str.upper().str.extract(r"(LTCT|HTCT|WC)", expand=False)
+        df["type"] = raw[ht].astype(str).str.upper().str.extract(r"(LTCT|HTCT|DTR|WC)", expand=False)
     else:
         df["type"] = fixed_type
     df["circle"] = _clean(raw[hc]) if hc is not None else ""
@@ -258,10 +259,11 @@ def aggregate(raw, hd, hw, hm, ht, fixed_type, hc=None, hs=None):
 # ---------------------------------------------------------------- calculations
 @st.cache_data(show_spinner=False)
 def month_tables(df, month, target, absent_down):
-    m = df[df["date"].map(lambda d: d.strftime("%Y-%m")) == month]
+    m_all = df[df["date"].map(lambda d: d.strftime("%Y-%m")) == month]
+    m = m_all[m_all["type"] != "DTR"]        # DTR meters have no daily target, so they stay out of target / Down figures
     p = m.pivot_table(index="worker", columns="date", values="meters", aggfunc="sum")
     p = p.reindex(sorted(p.columns), axis=1)
-    present = p.notna().to_numpy()
+    present = p.notna().to_numpy(dtype=bool)
     dates = list(p.columns)
     down = np.zeros_like(present)
     working = np.zeros(len(dates), dtype=bool)
@@ -273,7 +275,7 @@ def month_tables(df, month, target, absent_down):
             first = present.argmax(axis=1)
             idx = np.arange(len(dates))[None, :]
             down = (~present) & (idx >= first[:, None]) & working[None, :] & core[:, None]
-    vals = p.fillna(0).to_numpy()
+    vals = p.fillna(0).to_numpy(dtype=float)
     pres_days = present.sum(axis=1)
     met = ((vals >= target) & present).sum(axis=1)
     cols = {"Worker": p.index}
@@ -289,6 +291,9 @@ def month_tables(df, month, target, absent_down):
     for t in TYPES:
         if t in tp.columns:
             cols[t] = tp[t].reindex(p.index).fillna(0).astype(int).to_numpy()
+    if (m_all["type"] == "DTR").any():
+        dtr = m_all[m_all["type"] == "DTR"].groupby("worker")["meters"].sum()
+        cols["DTR"] = dtr.reindex(p.index).fillna(0).astype(int).to_numpy()
     cols.update({
         "Days present": pres_days,
         "Days down": down.sum(axis=1),
@@ -476,7 +481,7 @@ else:
 if nav == "Dashboard":
     st.markdown(f"""<div class="hero"><div class="hero-l">{logo_html()}
     <div class="eyebrow">Meter Installation Dashboard</div>
-    <div class="hl">Inside Genus Power's Journey to<br><span class="num">{_month_total:,}</span> Smart Meter Installations in Kanpur</div>
+    <div class="hl">Inside Genus Power's Journey to<br><span class="num">{_month_total:,}</span> Smart Meter Installations in Kanpur<br><span class="thism">in this month</span></div>
     <div class="sub">Genus Power Infrastructures Limited &nbsp;·&nbsp; Field team performance{(' &nbsp;·&nbsp; Installed in ' + _month_label) if _month_label else ''}</div></div>
     <div class="pill">{('Data till ' + last.strftime('%d %b %Y')) if last else 'No data yet'}</div></div>""",
                 unsafe_allow_html=True)
@@ -520,16 +525,17 @@ _lm = int((_ld >= target).sum())
 _lname = pd.Timestamp(dates[-1]).strftime("%d %b") if len(dates) else ""
 _mname = pd.Timestamp(month + "-01").strftime("%B %Y")
 avg_pd = tot_m / tot_p if tot_p else 0.0
+tot_all = int(mdf["meters"].sum())          # every meter of the month, DTR included
 
 if nav == "Dashboard":
-    r1 = st.columns(5)
+    r1 = st.columns(6)
     card(r1[0], "Total installed", f"{_total:,}", "All months, all types", None, "#1F6FEB")
-    card(r1[1], f"{pd.Timestamp(month + '-01').strftime('%b %Y')} meters", f"{tot_m:,}", f"{len(dates)} days of data", None, "#17A2B8")
-    for col, t, clr in zip(r1[2:], TYPES, ["#1F4E8C", "#4FA3A5", "#8A9BAE"]):
+    card(r1[1], f"{pd.Timestamp(month + '-01').strftime('%b %Y')} meters", f"{tot_all:,}", f"{len(dates)} days of data", None, "#17A2B8")
+    for col, t, clr in zip(r1[2:], TYPES, ["#1F4E8C", "#4FA3A5", "#8A9BAE", "#8E6BBF"]):
         n = int(by_type.get(t, 0))
-        card(col, f"{t} meters", f"{n:,}", f"{(n * 100 / tot_m if tot_m else 0):.0f}% of month", (n / tot_m if tot_m else 0), clr)
+        card(col, f"{t} meters", f"{n:,}", f"{(n * 100 / tot_all if tot_all else 0):.0f}% of month", (n / tot_all if tot_all else 0), clr)
 
-    r2 = st.columns(5)
+    r2 = st.columns(6)
     card(r2[0], "Active workers", f"{len(table)}", "at least 1 meter", None, "#2E7D5B")
     if has_wc and absent_down:
         _nd = int((table["Days down"] > 0).sum())
@@ -540,7 +546,7 @@ if nav == "Dashboard":
     else:
         card(r2[1], "Workers down", "–", "Needs WC data", None, "#B94A48")
     card(r2[2], f"Target met ({target}+)", f"{_lm}", f"of {_lw} workers on {_lname}", (_lm / _lw if _lw else 0), "#D9A441")
-    card(r2[3], "Avg / worker / day", f"{avg_pd:.1f}", f"Target is {target}", min(avg_pd / target, 1) if target else 0, "#6F42C1")
+    card(r2[3], "Avg / worker / day", f"{avg_pd:.1f}", f"Target is {target} (no DTR)", min(avg_pd / target, 1) if target else 0, "#6F42C1")
     if len(_cm):
         card(r2[4], "Top circle", str(_cm.idxmax()), f"{int(_cm.max()):,} meters", float(_cm.max() / _cm.sum()), "#F28C1B")
     else:
@@ -624,7 +630,9 @@ def day_report(p, present, down, dates, target, mdf, info):
                  hide_index=True, width="stretch", height=min(520, 38 + 35 * len(show)))
 
 
-if view == "Day report":
+if view == "Day report" and table.empty:
+    st.info("No WC, LTCT or HTCT installations in this month. DTR meters have no daily target, so there is no day report.")
+elif view == "Day report":
     day_report(p, present, down, dates, target, mdf, dict(zip(table["Worker"], zip(table["Circle"], table["Supervisor"]))))
 elif view == "Monthly report":
     grid = grid_table(p, down, dates)
