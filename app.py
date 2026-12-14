@@ -144,6 +144,25 @@ def apply_map(df):
     return df
 
 
+def read_map_file(f):
+    """Reads the supervisor sheet even when the column names are not on the first row."""
+    raw = (pd.read_csv(f, header=None, dtype=str) if f.name.lower().endswith(".csv")
+           else pd.read_excel(f, header=None, dtype=str))
+    hi = 0
+    for i in range(min(15, len(raw))):
+        if raw.iloc[i].astype(str).str.lower().str.contains(r"technician|worker|created by", regex=True).any():
+            hi = i
+            break
+    names, seen = [], {}
+    for j, c in enumerate(raw.iloc[hi]):
+        c = str(c).strip() if pd.notna(c) else f"Column {j + 1}"
+        seen[c] = seen.get(c, 0) + 1
+        names.append(c if seen[c] == 1 else f"{c} ({seen[c]})")
+    out = raw.iloc[hi + 1:].reset_index(drop=True)
+    out.columns = names
+    return out
+
+
 def save(df):
     out = df.sort_values(["date", "worker"]).copy()
     out["date"] = out["date"].astype(str)
@@ -355,7 +374,7 @@ with st.sidebar:
             mf = st.file_uploader("Excel or CSV with technician and supervisor", type=["xlsx", "xls", "csv"], key="mapf")
             if mf is not None:
                 try:
-                    mdf0 = pd.read_csv(mf, dtype=str) if mf.name.lower().endswith(".csv") else pd.read_excel(mf, dtype=str)
+                    mdf0 = read_map_file(mf)
                     mh = list(mdf0.columns)
                     gw = guess(mh, [r"technician|worker|created by|name"]) or 0
                     gs = guess(mh, [r"supervis"]) or (1 if len(mh) > 1 else 0)
