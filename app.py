@@ -467,12 +467,17 @@ def style_chart(ch):
 
 last = max(df["date"]) if not df.empty else None
 _total = int(df["meters"].sum())
-_first = min(df["date"]).strftime("%b %Y") if not df.empty else ""
+if not df.empty:
+    _lm_key = max(df["date"]).strftime("%Y-%m")
+    _month_total = int(df[df["date"].map(lambda d: d.strftime("%Y-%m") == _lm_key)]["meters"].sum())
+    _month_label = pd.Timestamp(_lm_key + "-01").strftime("%B %Y")
+else:
+    _month_total, _month_label = 0, ""
 if nav == "Dashboard":
     st.markdown(f"""<div class="hero"><div class="hero-l">{logo_html()}
     <div class="eyebrow">Meter Installation Dashboard</div>
-    <div class="hl">Inside Genus Power's Journey to<br><span class="num">{_total:,}</span> Smart Meter Installations in Kanpur</div>
-    <div class="sub">Genus Power Infrastructures Limited &nbsp;·&nbsp; Field team performance{(' &nbsp;·&nbsp; Installed since ' + _first) if _first else ''}</div></div>
+    <div class="hl">Inside Genus Power's Journey to<br><span class="num">{_month_total:,}</span> Smart Meter Installations in Kanpur</div>
+    <div class="sub">Genus Power Infrastructures Limited &nbsp;·&nbsp; Field team performance{(' &nbsp;·&nbsp; Installed in ' + _month_label) if _month_label else ''}</div></div>
     <div class="pill">{('Data till ' + last.strftime('%d %b %Y')) if last else 'No data yet'}</div></div>""",
                 unsafe_allow_html=True)
 else:
@@ -548,7 +553,7 @@ if nav == "Dashboard":
     with st.container(border=True):
         st.markdown("#### Meters installed per day")
         bars = alt.Chart(daily).mark_bar(size=14, cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
-            x=alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-45)),
+            x=alt.X("date:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-60, tickCount="day", labelOverlap=False, labelFontSize=10)),
             y=alt.Y("meters:Q", title=None),
             color=alt.Color("type:N", scale=alt.Scale(domain=list(TYPE_COLORS), range=list(TYPE_COLORS.values())),
                             legend=alt.Legend(orient="top", title=None)),
