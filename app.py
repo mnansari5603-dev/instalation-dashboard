@@ -228,8 +228,8 @@ def read_upload(f):
         f.seek(0)
         reader = lambda cols: pd.read_excel(f, usecols=cols)
     headers = [str(h) for h in head.columns]
-    d = guess(headers, [r"^installation$", r"installation date|installed on|submitted on", r"date|tarikh"])
-    w = guess(headers, [r"created by", r"installer|worker|technician|engineer|employee name|lineman", r"\bname\b|naam"], skip=(d,))
+    d = guess(headers, [r"^installation$", r"installation date|installed on|submitted on|install.*date|date.*install|commission.*date", r"date|tarikh"])
+    w = guess(headers, [r"created by", r"installed by|installer|worker|technician|engineer|employee name|lineman|created.*by|user", r"\bname\b|naam"], skip=(d,))
     m = guess(headers, [r"^meters?(\s*installed)?$|^(no\.? of |total )?meters?\s*(installed|count|done)$"], skip=(d, w))
     t = guess(headers, [r"^installation type$"], skip=(d, w))
     c = guess(headers, [r"^circle name$", r"^circle$"], skip=(d, w))
@@ -494,7 +494,7 @@ if df.empty:
     st.stop()
 
 avail = [t for t in TYPES if t in set(df["type"])]
-fc1, fc2, fc3 = st.columns([1, 1.5, 1.5])
+fc1, fc2, fc3, fc4 = st.columns([1, 1.2, 1.2, 1.2])
 sel_type = fc2.selectbox("Meter type", ["All types"] + avail)
 sel_types = avail if sel_type == "All types" else [sel_type]
 df_full = df[df["type"].isin(sel_types)]
@@ -510,6 +510,11 @@ months = sorted({d.strftime("%Y-%m") for d in df["date"]}, reverse=True)
 month = fc1.selectbox("Month", months, format_func=lambda x: pd.Timestamp(x + "-01").strftime("%B %Y"))
 p, present, down, dates, working, table = month_tables(df, month, target, absent_down)
 mdf = df[df["date"].map(lambda d: d.strftime("%Y-%m") == month)]
+day_opts = sorted(set(mdf["date"]), reverse=True)
+sel_day = fc4.selectbox("Date", day_opts, format_func=lambda d: d.strftime("%d %b %Y (%a)"))
+_dd = mdf[mdf["date"] == sel_day]
+_dd_by = _dd.groupby("type")["meters"].sum().to_dict()
+_dd_total = int(_dd["meters"].sum())
 has_wc = bool((mdf["type"] == "WC").any())
 tot_m, tot_p, tot_met = int(table["Meters"].sum()), int(table["Days present"].sum()), int(table["Days target met"].sum())
 tot_down = int(table["Days down"].sum())
@@ -519,17 +524,18 @@ type_line = " · ".join(f"{t} {by_type[t]:,}" for t in TYPES if t in by_type)
 
 _cm = df_full[df_full["date"].map(lambda d: d.strftime("%Y-%m") == month)].groupby("circle")["meters"].sum()
 _cm = _cm[_cm.index != "Unknown"] if (_cm.index != "Unknown").any() else _cm
-_ld = p.iloc[:, -1].fillna(0) if p.shape[1] else pd.Series(dtype=float)
+_ld = p[sel_day].fillna(0) if sel_day in p.columns else pd.Series(dtype=float)
 _lw = int((_ld > 0).sum())
 _lm = int((_ld >= target).sum())
-_lname = pd.Timestamp(dates[-1]).strftime("%d %b") if len(dates) else ""
+_lname = sel_day.strftime("%d %b")
 _mname = pd.Timestamp(month + "-01").strftime("%B %Y")
 avg_pd = tot_m / tot_p if tot_p else 0.0
 tot_all = int(mdf["meters"].sum())          # every meter of the month, DTR included
 
 if nav == "Dashboard":
     r1 = st.columns(6)
-    card(r1[0], "Total installed", f"{_total:,}", "All months, all types", None, "#1F6FEB")
+    card(r1[0], f"Meters on {sel_day.strftime('%d %b')}", f"{_dd_total:,}",
+         " · ".join(f"{t} {int(_dd_by[t])}" for t in TYPES if t in _dd_by) or "no entry", None, "#1F6FEB")
     card(r1[1], f"{pd.Timestamp(month + '-01').strftime('%b %Y')} meters", f"{tot_all:,}", f"{len(dates)} days of data", None, "#17A2B8")
     for col, t, clr in zip(r1[2:], TYPES, ["#1F4E8C", "#4FA3A5", "#8A9BAE", "#8E6BBF"]):
         n = int(by_type.get(t, 0))
